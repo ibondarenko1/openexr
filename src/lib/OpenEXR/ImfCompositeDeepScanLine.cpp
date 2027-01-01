@@ -339,36 +339,37 @@ composite_line (
         (static_cast<int64_t> (_Data->_dataWindow.max.x) -
          _Data->_dataWindow.min.x + 1);
 
+    if (pointers.empty ()) return; // no source, so no pixels
+
+    // look up the arrays once, not for every pixel
+    const size_t  num_channels = names.size ();
+    float*        output       = output_pixel.data ();
+    const float** input        = inputs.data ();
+    const int*    buffer_map   = _Data->_bufferMap.data ();
+
+    // if there's a zback, set all channels independently,
+    // otherwise, set 0 and 1 to point to Z
+    vector<const float* const*> first_part (num_channels);
+    for (size_t channel = 0; channel < num_channels; channel++)
+    {
+        size_t source       = (channel == 1 && !_Data->_zback) ? 0 : channel;
+        first_part[channel] = pointers[0][source].data ();
+    }
+    const float* const* const* samples = first_part.data ();
+
     for (int x = _Data->_dataWindow.min.x; x <= _Data->_dataWindow.max.x; x++)
     {
-        // set inputs[] to point to the first sample of the first part of each channel
-        // if there's a zback, set all channel independently...
-
-        if (_Data->_zback)
+        // set input[] to point to the first sample of the first part of each channel
+        for (size_t channel = 0; channel < num_channels; channel++)
         {
-
-            for (size_t channel = 0; channel < names.size (); channel++)
-            {
-                inputs[channel] = pointers[0][channel][pixel];
-            }
+            input[channel] = samples[channel][pixel];
         }
-        else
-        {
 
-            // otherwise, set 0 and 1 to point to Z
-
-            inputs[0] = pointers[0][0][pixel];
-            inputs[1] = pointers[0][0][pixel];
-            for (size_t channel = 2; channel < names.size (); channel++)
-            {
-                inputs[channel] = pointers[0][channel][pixel];
-            }
-        }
         comp->composite_pixel (
-            &output_pixel[0],
-            &inputs[0],
+            output,
+            input,
             &names[0],
-            static_cast<int> (names.size ()),
+            static_cast<int> (num_channels),
             total_sizes[pixel],
             num_sources[pixel]);
 
@@ -382,8 +383,7 @@ composite_line (
              it++)
         {
 
-            float value = output_pixel
-                [_Data->_bufferMap[channel_number]]; // value to write
+            float value = output[buffer_map[channel_number]]; // value to write
             intptr_t base = reinterpret_cast<intptr_t> (it.slice ().base);
 
             // cast to half float if necessary
@@ -503,20 +503,23 @@ CompositeDeepScanLine::readPixels (int start, int end)
     //
     // accumulate pixel counts
     //
-    for (size_t ptr = 0; ptr < total_pixels; ptr++)
+    for (size_t j = 0; j < parts; j++)
     {
-        total_sizes[ptr] = 0;
-        num_sources[ptr] = 0;
-        for (size_t j = 0; j < parts; j++)
+        const vector<unsigned int>& part_counts = counts[j];
+
+        for (size_t ptr = 0; ptr < total_pixels; ptr++)
         {
-            if (total_sizes[ptr] > std::numeric_limits<unsigned int>::max() - counts[j][ptr])
+            const unsigned int count = part_counts[ptr];
+            unsigned int&      total = total_sizes[ptr];
+
+            if (total > std::numeric_limits<unsigned int>::max () - count)
                 throw IEX_NAMESPACE::ArgExc (
                     "Cannot composite scanline: pixel cannot have more than UINT_MAX samples");
-                
-            total_sizes[ptr] += counts[j][ptr];
-            if (counts[j][ptr] > 0) num_sources[ptr]++;
+
+            total += count;
+            if (count > 0) num_sources[ptr]++;
+            overall_sample_count += count;
         }
-        overall_sample_count += total_sizes[ptr];
     }
 
     if (maximumSampleCount > 0 && overall_sample_count > maximumSampleCount)
@@ -551,9 +554,20 @@ CompositeDeepScanLine::readPixels (int start, int end)
 
             //
             // allocate pointers for channel data
+            // (look up the arrays of the parts once, not for every pixel)
             //
 
-            int64_t offset = 0;
+            vector<float**>             part_pointers (parts);
+            vector<const unsigned int*> part_counts (parts);
+
+            for (size_t part = 0; part < parts; part++)
+            {
+                part_pointers[part] = pointers[part][channel].data ();
+                part_counts[part]   = counts[part].data ();
+            }
+
+            float*  channel_samples = samples[channel].data ();
+            int64_t offset          = 0;
 
             for (size_t pixel = 0; pixel < total_pixels; pixel++)
             {
@@ -561,8 +575,8 @@ CompositeDeepScanLine::readPixels (int start, int end)
                      part < parts && offset < overall_sample_count;
                      part++)
                 {
-                    pointers[part][channel][pixel] = &samples[channel][offset];
-                    offset += counts[part][pixel];
+                    part_pointers[part][pixel] = channel_samples + offset;
+                    offset += part_counts[part][pixel];
                 }
             }
         }
